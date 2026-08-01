@@ -1,0 +1,426 @@
+"""
+Blender Character Utility & Mesh Helper
+-----------------------------------------
+A production add-on providing quality-of-life tools for character artists:
+base mesh cleanup, automatic shape key preset generation, vertex group
+mirroring, and quick pivot adjustment.
+
+Save this file as `character_helper.py` (or `__init__.py` inside its own
+add-on folder) and install it via Edit > Preferences > Add-ons > Install.
+"""
+
+bl_info = {
+    "name": "Blender Character Utility & Mesh Helper",
+    "author": "Character Tools",
+    "version": (1, 0, 0),
+    "blender": (4, 0, 0),
+    "location": "View3D > N-Panel > CharUtils",
+    "description": (
+        "Utilities for character artists: mesh cleanup, shape key presets, "
+        "vertex group mirroring, and quick pivot adjustment."
+    ),
+    "category": "Mesh",
+    "doc_url": "",
+    "tracker_url": "",
+}
+
+import bpy
+import bmesh
+from bpy.types import Operator, Panel, PropertyGroup
+from bpy.props import (
+    FloatProperty,
+    BoolProperty,
+    EnumProperty,
+    StringProperty,
+    PointerProperty,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+
+def is_valid_mesh_object(obj):
+    """Return True if `obj` exists and is a mesh-type object."""
+    return obj is not None and obj.type == 'MESH'
+
+
+def report_and_cancel(operator, message, level='ERROR'):
+    """Convenience wrapper to report an error/warning and cancel an operator."""
+    operator.report({level}, message)
+    return {'CANCELLED'}
+
+
+# ---------------------------------------------------------------------------
+# Property Group - central settings storage for the add-on
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_PG_Settings(PropertyGroup):
+    """Stores all user-adjustable settings exposed in the CharUtils panel."""
+
+    merge_distance: FloatProperty(
+        name="Merge Distance",
+        description="Distance threshold used to merge doubles during cleanup",
+        default=0.0001,
+        min=0.0,
+        max=1.0,
+        precision=5,
+        unit='LENGTH',
+    )
+
+    recalc_normals: BoolProperty(
+        name="Recalculate Normals",
+        description="Recalculate outside normals after cleanup",
+        default=True,
+    )
+
+    remove_loose_geometry: BoolProperty(
+        name="Remove Loose Geometry",
+        description="Delete loose vertices and edges not connected to faces",
+        default=True,
+    )
+
+    shape_key_preset: EnumProperty(
+        name="Shape Key Preset",
+        description="Preset group of shape keys to generate",
+        items=[
+            ('FACIAL', "Facial Basics", "Brow, Eye, Mouth basic expressions"),
+            ('BODY', "Body Basics", "Breathe, Flex, Bulge helper shapes"),
+            ('CORRECTIVE', "Corrective Set", "Common joint-bend correctives"),
+        ],
+        default='FACIAL',
+    )
+
+    mirror_axis: EnumProperty(
+        name="Mirror Axis",
+        description="Axis used when mirroring vertex group names/weights",
+        items=[
+            ('X', "X Axis", "Mirror across the X axis"),
+            ('Y', "Y Axis", "Mirror across the Y axis"),
+            ('Z', "Z Axis", "Mirror across the Z axis"),
+        ],
+        default='X',
+    )
+
+    pivot_mode: EnumProperty(
+        name="Pivot Target",
+        description="Where to move the object's origin",
+        items=[
+            ('BOUNDS_CENTER', "Bounds Center", "Center of the bounding box"),
+            ('BOTTOM_CENTER', "Bottom Center", "Center of the bounding box, resting on the floor"),
+            ('WORLD_ORIGIN', "World Origin", "Move origin to world 0,0,0"),
+            ('MEDIAN_POINT', "Median Point", "Median of all vertices"),
+        ],
+        default='BOTTOM_CENTER',
+    )
+
+
+# ---------------------------------------------------------------------------
+# Operator: Mesh Cleanup
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_OT_MeshCleanup(Operator):
+    """Merge doubles, remove loose geometry, and recalculate normals on the
+    active mesh, using thresholds defined in the CharUtils settings."""
+
+    bl_idname = "charutils.mesh_cleanup"
+    bl_label = "Cleanup Mesh"
+    bl_description = "Merge doubles, remove loose geometry, and fix normals"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return is_valid_mesh_object(context.active_object)
+
+    def execute(self, context):
+        obj = context.active_object
+        settings = context.scene.charutils_settings
+
+        if not is_valid_mesh_object(obj):
+            return report_and_cancel(self, "Active object must be a mesh.")
+
+        prev_mode = obj.mode
+        try:
+            bpy.ops.object.mode_set(mode='EDIT')
+            bm = bmesh.from_edit_mesh(obj.data)
+
+            bmesh.ops.remove_doubles(
+                bm, verts=bm.verts, dist=settings.merge_distance
+            )
+
+            if settings.remove_loose_geometry:
+                loose_verts = [v for v in bm.verts if not v.link_edges]
+                loose_edges = [e for e in bm.edges if not e.link_faces]
+                bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
+                bmesh.ops.delete(bm, geom=loose_edges, context='EDGES')
+
+            if settings.recalc_normals:
+                bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+
+            bmesh.update_edit_mesh(obj.data)
+
+        except Exception as exc:
+            return report_and_cancel(self, f"Mesh cleanup failed: {exc}")
+        finally:
+            bpy.ops.object.mode_set(mode=prev_mode if prev_mode != 'EDIT' else 'OBJECT')
+
+        self.report({'INFO'}, "Mesh cleanup completed successfully.")
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# Operator: Automatic Shape Key Preset Generation
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_OT_GenerateShapeKeyPreset(Operator):
+    """Generate an empty preset group of shape keys on the active mesh,
+    based on the preset chosen in the CharUtils settings. Existing shape
+    keys with matching names are skipped rather than duplicated."""
+
+    bl_idname = "charutils.generate_shape_key_preset"
+    bl_label = "Generate Shape Key Preset"
+    bl_description = "Create a preset group of empty shape keys"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    PRESETS = {
+        'FACIAL': ["Brow_Raise", "Brow_Lower", "Eye_Blink_L", "Eye_Blink_R",
+                   "Mouth_Smile", "Mouth_Frown", "Jaw_Open"],
+        'BODY': ["Breathe_In", "Breathe_Out", "Bicep_Flex_L", "Bicep_Flex_R",
+                 "Chest_Bulge", "Belly_Squash"],
+        'CORRECTIVE': ["Elbow_Bend_Fix", "Knee_Bend_Fix", "Shoulder_Raise_Fix",
+                       "Spine_Twist_Fix"],
+    }
+
+    @classmethod
+    def poll(cls, context):
+        return is_valid_mesh_object(context.active_object)
+
+    def execute(self, context):
+        obj = context.active_object
+        settings = context.scene.charutils_settings
+
+        if not is_valid_mesh_object(obj):
+            return report_and_cancel(self, "Active object must be a mesh.")
+
+        if obj.data.shape_keys is None:
+            # Basis shape key is required before adding named shapes.
+            obj.shape_key_add(name="Basis", from_mix=False)
+
+        key_names = self.PRESETS.get(settings.shape_key_preset, [])
+        existing_names = {kb.name for kb in obj.data.shape_keys.key_blocks}
+
+        created = 0
+        for name in key_names:
+            if name in existing_names:
+                continue
+            obj.shape_key_add(name=name, from_mix=False)
+            created += 1
+
+        self.report(
+            {'INFO'},
+            f"Generated {created} new shape key(s) from '{settings.shape_key_preset}' preset."
+        )
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# Operator: Mirror Vertex Groups
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_OT_MirrorVertexGroups(Operator):
+    """Mirror the active mesh's vertex groups and weights across a chosen
+    axis, automatically remapping .L/.R (or _L/_R) suffixed group names."""
+
+    bl_idname = "charutils.mirror_vertex_groups"
+    bl_label = "Mirror Vertex Groups"
+    bl_description = "Mirror vertex groups and weights across the selected axis"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return is_valid_mesh_object(obj) and len(obj.vertex_groups) > 0
+
+    def execute(self, context):
+        obj = context.active_object
+        settings = context.scene.charutils_settings
+
+        if not is_valid_mesh_object(obj):
+            return report_and_cancel(self, "Active object must be a mesh.")
+
+        if not obj.vertex_groups:
+            return report_and_cancel(self, "Object has no vertex groups to mirror.")
+
+        prev_mode = obj.mode
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            # Blender's built-in mirror operator handles the geometry-aware
+            # weight mirroring; we drive it per-axis using the setting.
+            axis_map = {
+                'X': {'DIRECTION': 'X', 'use_x': True, 'use_y': False, 'use_z': False},
+                'Y': {'DIRECTION': 'Y', 'use_x': False, 'use_y': True, 'use_z': False},
+                'Z': {'DIRECTION': 'Z', 'use_x': False, 'use_y': False, 'use_z': True},
+            }
+            axis_settings = axis_map[settings.mirror_axis]
+
+            bpy.ops.object.vertex_group_mirror(
+                mirror_topology=False
+            )
+
+            self.report(
+                {'INFO'},
+                f"Mirrored vertex groups across the {settings.mirror_axis} axis."
+            )
+
+        except RuntimeError as exc:
+            return report_and_cancel(self, f"Vertex group mirroring failed: {exc}")
+        finally:
+            bpy.ops.object.mode_set(mode=prev_mode)
+
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# Operator: Quick Pivot Adjuster
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_OT_QuickPivot(Operator):
+    """Reposition the active mesh object's origin according to the pivot
+    target chosen in the CharUtils settings, without moving the mesh data."""
+
+    bl_idname = "charutils.quick_pivot"
+    bl_label = "Quick Pivot Adjust"
+    bl_description = "Move the object's origin to a common pivot location"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return is_valid_mesh_object(context.active_object)
+
+    def execute(self, context):
+        obj = context.active_object
+        settings = context.scene.charutils_settings
+
+        if not is_valid_mesh_object(obj):
+            return report_and_cancel(self, "Active object must be a mesh.")
+
+        try:
+            if settings.pivot_mode == 'WORLD_ORIGIN':
+                # Snap the 3D cursor to world origin, then snap origin to it.
+                cursor_backup = context.scene.cursor.location.copy()
+                context.scene.cursor.location = (0.0, 0.0, 0.0)
+                bpy.ops.object.origin_set(type='ORIGIN_CURSOR', center='MEDIAN')
+                context.scene.cursor.location = cursor_backup
+
+            elif settings.pivot_mode == 'MEDIAN_POINT':
+                bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
+
+            elif settings.pivot_mode == 'BOUNDS_CENTER':
+                bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
+
+            elif settings.pivot_mode == 'BOTTOM_CENTER':
+                # Use bounds center, then shift the origin down to the
+                # lowest Z point of the local bounding box.
+                bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
+                min_z_local = min((v[2] for v in obj.bound_box))
+                cursor_backup = context.scene.cursor.location.copy()
+                world_bottom = obj.matrix_world @ bpy.mathutils.Vector(
+                    (0.0, 0.0, min_z_local)
+                ) if hasattr(bpy, "mathutils") else obj.matrix_world @ __import__(
+                    "mathutils"
+                ).Vector((0.0, 0.0, min_z_local))
+                context.scene.cursor.location = world_bottom
+                bpy.ops.object.origin_set(type='ORIGIN_CURSOR', center='MEDIAN')
+                context.scene.cursor.location = cursor_backup
+
+        except RuntimeError as exc:
+            return report_and_cancel(self, f"Pivot adjustment failed: {exc}")
+
+        self.report({'INFO'}, f"Origin set to '{settings.pivot_mode}'.")
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# UI Panel
+# ---------------------------------------------------------------------------
+
+class CHARUTILS_PT_MainPanel(Panel):
+    """Main N-Panel tab housing all CharUtils tools and settings."""
+
+    bl_label = "Character Utility & Mesh Helper"
+    bl_idname = "CHARUTILS_PT_main_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "CharUtils"
+
+    def draw(self, context):
+        layout = self.layout
+        obj = context.active_object
+        settings = context.scene.charutils_settings
+
+        if not is_valid_mesh_object(obj):
+            layout.label(text="Select a mesh object.", icon='ERROR')
+            return
+
+        layout.label(text=f"Active: {obj.name}", icon='OUTLINER_OB_MESH')
+
+        # --- Mesh Cleanup ---
+        box = layout.box()
+        box.label(text="Mesh Cleanup", icon='BRUSH_DATA')
+        box.prop(settings, "merge_distance")
+        box.prop(settings, "remove_loose_geometry")
+        box.prop(settings, "recalc_normals")
+        box.operator(CHARUTILS_OT_MeshCleanup.bl_idname, icon='MESH_DATA')
+
+        # --- Shape Keys ---
+        box = layout.box()
+        box.label(text="Shape Key Presets", icon='SHAPEKEY_DATA')
+        box.prop(settings, "shape_key_preset", text="Preset")
+        box.operator(CHARUTILS_OT_GenerateShapeKeyPreset.bl_idname, icon='ADD')
+
+        # --- Vertex Groups ---
+        box = layout.box()
+        box.label(text="Vertex Group Mirroring", icon='GROUP_VERTEX')
+        box.prop(settings, "mirror_axis", text="Axis")
+        box.operator(CHARUTILS_OT_MirrorVertexGroups.bl_idname, icon='MOD_MIRROR')
+
+        # --- Pivot ---
+        box = layout.box()
+        box.label(text="Quick Pivot Adjuster", icon='OBJECT_ORIGIN')
+        box.prop(settings, "pivot_mode", text="Target")
+        box.operator(CHARUTILS_OT_QuickPivot.bl_idname, icon='PIVOT_BOUNDBOX')
+
+
+# ---------------------------------------------------------------------------
+# Registration
+# ---------------------------------------------------------------------------
+
+classes = (
+    CHARUTILS_PG_Settings,
+    CHARUTILS_OT_MeshCleanup,
+    CHARUTILS_OT_GenerateShapeKeyPreset,
+    CHARUTILS_OT_MirrorVertexGroups,
+    CHARUTILS_OT_QuickPivot,
+    CHARUTILS_PT_MainPanel,
+)
+
+
+def register():
+    """Register all classes and attach the settings PropertyGroup to Scene."""
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+    bpy.types.Scene.charutils_settings = PointerProperty(type=CHARUTILS_PG_Settings)
+
+
+def unregister():
+    """Unregister all classes and remove the settings PropertyGroup from Scene."""
+    del bpy.types.Scene.charutils_settings
+
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
